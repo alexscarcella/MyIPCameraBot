@@ -1,0 +1,60 @@
+# MyIPCameraBot configuration. Copy to config.toml and edit.
+
+[telegram]
+# Token from @BotFather. You can leave it empty and set the
+# MYIPCAMERABOT_TOKEN environment variable instead.
+token = ""
+
+[general]
+# Folder where the cameras save their motion pictures (FTP, SMB, NFS share...)
+images_path = "/srv/cctv"
+# Also watch subfolders (many cameras create one folder per day)
+recursive = true
+# Minimum seconds between two alerts, to avoid a flood of pictures
+min_seconds_between_alerts = 10
+# Delete pictures older than this many days (0 = keep everything)
+keep_days = 30
+# Log file, rotated (5 x 500 KB). Empty = console / journal only
+log_file = ""
+
+# Users allowed to talk to the bot. To find your chat_id, send a message
+# to your bot and open https://api.telegram.org/bot<TOKEN>/getUpdates
+[[users]]
+name = "Mario"
+chat_id = 111111111
+push = true
+
+[[users]]
+name = "Alice"
+chat_id = 222222222
+push = false
+
+# Cameras. Every URL is optional except snapshot_url (needed by /jpg).
+# auth = "basic", "digest" or "none". Use a camera account with few rights.
+
+# D-Link DCS-932L (2016 article; end of support 2019)
+[[cameras]]
+name = "entrance"
+user = "viewer"
+password = "change-me"
+auth = "basic"
+snapshot_url = "http://192.168.1.20/image/jpeg.cgi"
+motion_on_url = "http://192.168.1.20/motion.cgi?MotionDetectionEnable=1&ConfigReboot=no"
+motion_off_url = "http://192.168.1.20/motion.cgi?MotionDetectionEnable=0&ConfigReboot=no"
+ir_auto_url = "http://192.168.1.20/daynight.cgi?DayNightMode=0&ConfigReboot=0"
+ir_on_url = "http://192.168.1.20/daynight.cgi?DayNightMode=2&ConfigReboot=0"
+ir_off_url = "http://192.168.1.20/daynight.cgi?DayNightMode=3&ConfigReboot=0"
+
+# Generic ONVIF/Hikvision-style camera (digest authentication)
+[[cameras]]
+name = "garden"
+user = "viewer"
+password = "change-me"
+auth = "digest"
+snapshot_url = "http://192.168.1.21/ISAPI/Streaming/channels/101/picture"
+
+# Reolink (non-battery models): user and password go in the URL
+[[cameras]]
+name = "garage"
+auth = "none"
+snapshot_url = "http://192.168.1.22/cgi-bin/api.cgi?cmd=Snap&channel=0&rs=bot&user=viewer&password=change-me"
