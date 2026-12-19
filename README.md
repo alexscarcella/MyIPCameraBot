@@ -10,6 +10,8 @@ The bot only makes outbound HTTPS requests to Telegram.
 
 Full story (Italian and English): <https://www.ccworld.it/2016/08/videosorveglianza-casalinga-via-telegram/>
 
+![MyIPCameraBot](resources/cover.jpg)
+
 ![architecture](resources/MyIPCameraBot.png)
 
 ## Commands
