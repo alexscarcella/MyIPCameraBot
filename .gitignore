@@ -104,3 +104,9 @@ ENV/
 /MyIPCameraBot.service
 /MyIPCameraBot_config.py
 /.gitignore
+
+# MyIPCameraBot 5
+config.toml
+.venv/
+images/
+*.log

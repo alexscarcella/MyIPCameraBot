@@ -1,0 +1,15 @@
+# /etc/systemd/system/myipcamerabot.service
+[Unit]
+Description=MyIPCameraBot - IP camera alerts on Telegram
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/MyIPCameraBot
+ExecStart=/home/pi/MyIPCameraBot/.venv/bin/python MyIPCameraBot.py -c config.toml
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

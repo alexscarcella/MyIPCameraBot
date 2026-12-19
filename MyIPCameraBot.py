@@ -1,430 +1,418 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
-Devi editare il file di configurazione MyIPCameraBot_config.py
-Puoi fare riferimento al file di esempio MyIPCameraBot_config.example
--
-You must edit the configuration file MyIPCameraBot_config.py
-You may refer to the sample files MyIPCameraBot_config.example
+MyIPCameraBot 5 - motion snapshots from your IP cameras to Telegram.
+
+The cameras upload a JPEG to a local folder (FTP, SMB, NFS...) when they
+detect motion. The bot watches that folder and sends each new picture to the
+Telegram users listed in the configuration. Users can also ask for a live
+snapshot, switch motion detection and night mode, and pause notifications.
+
+Nothing is exposed to the Internet: the bot only makes outbound HTTPS
+requests to api.telegram.org (long polling), no incoming port is needed.
+
+Requirements: Python 3.11+, requests, watchdog.
+Configuration: config.toml (see config.example.toml).
+More info: https://www.ccworld.it/2016/08/videosorveglianza-casalinga-via-telegram/
 """
-import MyIPCameraBot_config
-import sys
-import time
-import os
-import glob
-import telepot
-import requests
-import socket
+from __future__ import annotations
+
+import argparse
+import io
 import logging
 import logging.handlers
-import io
+import os
+import socket
+import sys
+import threading
+import time
+import tomllib
 from datetime import datetime
-from PIL import Image
-from requests.auth import HTTPBasicAuth
-from watchdog.observers import Observer
+from pathlib import Path
+
+import requests
+from requests.auth import HTTPBasicAuth, HTTPDigestAuth
 from watchdog.events import FileSystemEventHandler
-from datetime import datetime
-from telepot.namedtuple import ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, ForceReply
-from base64 import b64encode
+from watchdog.observers import Observer
 
-# pip install Pillow
+__version__ = "5.0"
+
+IMAGE_EXT = {".jpg", ".jpeg"}
+log = logging.getLogger("MyIPCameraBot")
 
 
-# ------ GESTORE DEI COMANDI DEL BOT
-class BotCommandsHandler(telepot.Bot):
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+def load_config(path: Path) -> dict:
+    with open(path, "rb") as f:
+        cfg = tomllib.load(f)
+    tg = cfg.setdefault("telegram", {})
+    # the token can also come from the environment, so config.toml holds no secret
+    tg["token"] = os.environ.get("MYIPCAMERABOT_TOKEN", tg.get("token", ""))
+    if not tg["token"]:
+        sys.exit("Missing Telegram token: set [telegram] token or MYIPCAMERABOT_TOKEN")
+    tg.setdefault("api_url", "https://api.telegram.org")
+    g = cfg.setdefault("general", {})
+    g.setdefault("images_path", "./images")
+    g.setdefault("recursive", True)
+    g.setdefault("min_seconds_between_alerts", 10)
+    g.setdefault("keep_days", 0)  # 0 = never delete old pictures automatically
+    g.setdefault("log_file", "")
+    cfg.setdefault("users", [])
+    cfg.setdefault("cameras", [])
+    if not cfg["users"]:
+        sys.exit("No [[users]] in the configuration")
+    for u in cfg["users"]:
+        u["chat_id"] = int(u["chat_id"])
+        u.setdefault("push", True)
+    return cfg
 
-    # definisco il gestore che deve essere invocato nel loop del bot
-    def handle(self, msg):
+
+# --------------------------------------------------------------------------
+# Telegram Bot API (plain HTTPS calls, no framework to go out of date)
+# --------------------------------------------------------------------------
+class Telegram:
+    def __init__(self, token: str, api_url: str):
+        self.base = f"{api_url.rstrip('/')}/bot{token}/"
+        self.http = requests.Session()
+
+    def call(self, method: str, http_timeout: float = 30, files=None, **params):
+        for attempt in range(5):
+            try:
+                r = self.http.post(self.base + method, data=params if files else None,
+                                   json=None if files else params, files=files, timeout=http_timeout)
+                data = r.json()
+            except (requests.RequestException, ValueError) as e:
+                log.warning("Telegram %s failed (%s), retrying", method, e)
+                time.sleep(min(2 ** attempt, 30))
+                if files:
+                    for f in files.values():
+                        f[1].seek(0)
+                continue
+            if data.get("ok"):
+                return data["result"]
+            retry = data.get("parameters", {}).get("retry_after")
+            if retry:  # flood control: Telegram tells us how long to wait
+                time.sleep(retry)
+                continue
+            raise RuntimeError(f"Telegram {method}: {data.get('description')}")
+        raise RuntimeError(f"Telegram {method}: no answer after 5 attempts")
+
+    def send_message(self, chat_id: int, text: str, keyboard=None, remove_keyboard=False):
+        params = {"chat_id": chat_id, "text": text}
+        if keyboard:
+            params["reply_markup"] = {"keyboard": [[{"text": t} for t in row] for row in keyboard],
+                                      "resize_keyboard": True, "one_time_keyboard": True}
+        elif remove_keyboard:
+            params["reply_markup"] = {"remove_keyboard": True}
+        return self.call("sendMessage", **params)
+
+    def send_photo(self, chat_id: int, photo: Path | bytes, caption: str = ""):
+        content = photo.read_bytes() if isinstance(photo, Path) else photo
+        files = {"photo": ("snapshot.jpg", io.BytesIO(content), "image/jpeg")}
+        return self.call("sendPhoto", http_timeout=60, files=files, chat_id=chat_id, caption=caption)
+
+
+# --------------------------------------------------------------------------
+# Cameras
+# --------------------------------------------------------------------------
+class Camera:
+    """A camera driven through the HTTP URLs of its own web interface or API."""
+
+    def __init__(self, c: dict):
+        self.name = c["name"]
+        self.urls = c
+        user, pwd = c.get("user", ""), c.get("password", "")
+        mode = c.get("auth", "basic").lower()
+        self.auth = None if mode == "none" else (
+            HTTPDigestAuth(user, pwd) if mode == "digest" else HTTPBasicAuth(user, pwd))
+        self.verify = c.get("verify_tls", True)
+
+    def get(self, key: str) -> requests.Response | None:
+        url = self.urls.get(key)
+        if not url:
+            return None
+        r = requests.get(url, auth=self.auth, timeout=10, verify=self.verify)
+        r.raise_for_status()
+        return r
+
+    def snapshot(self) -> bytes:
+        r = self.get("snapshot_url")
+        if r is None:
+            raise RuntimeError("snapshot_url not configured")
+        if not r.content.startswith(b"\xff\xd8"):
+            raise RuntimeError("the camera did not answer with a JPEG")
+        return r.content
+
+
+# --------------------------------------------------------------------------
+# The bot
+# --------------------------------------------------------------------------
+HELP = ("My commands:\n"
+        "/jpg - a snapshot from every camera now\n"
+        "/motion - switch motion detection on the cameras\n"
+        "/night - set night mode (infrared)\n"
+        "/pause - stop my alerts to you\n"
+        "/resume - send me alerts again\n"
+        "/status - how I am doing\n"
+        "/rep - pictures stored in the folder\n"
+        "/help - this list")
+
+KEY_MOTION = [["Motion detection ON", "Motion detection OFF"], ["Cancel"]]
+KEY_NIGHT = [["IR auto"], ["IR on", "IR off"], ["Cancel"]]
+KEY_REP = [["Clear repository", "Cancel"]]
+
+
+class Bot:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.tg = Telegram(cfg["telegram"]["token"], cfg["telegram"]["api_url"])
+        self.users = {u["chat_id"]: u for u in cfg["users"]}
+        self.cameras = [Camera(c) for c in cfg["cameras"]]
+        self.images = Path(cfg["general"]["images_path"]).expanduser()
+        self.images.mkdir(parents=True, exist_ok=True)
+        self.started = datetime.now()
+        self.last_alert = 0.0
+        self.alert_lock = threading.Lock()
+        self.sent: set[str] = set()  # files already sent (created + closed events)
+        self.stop = threading.Event()
+
+    # ---- outgoing ---------------------------------------------------------
+    def broadcast(self, text: str):
+        for u in self.users.values():
+            if u["push"]:
+                self._safe(self.tg.send_message, u["chat_id"], text)
+
+    def alert(self, path: Path):
+        """Send a picture saved by a camera to every user with push enabled."""
+        key = str(path)
+        with self.alert_lock:
+            if key in self.sent:
+                return
+            now = time.monotonic()
+            wait = self.cfg["general"]["min_seconds_between_alerts"]
+            if now - self.last_alert < wait:
+                log.info("Skipped %s: less than %ss since the last alert", path.name, wait)
+                self.sent.add(key)
+                return
+            self.last_alert = now
+            self.sent.add(key)
+            if len(self.sent) > 1000:
+                self.sent.clear()
+        if not wait_until_complete(path):
+            log.warning("File %s never became a complete JPEG", path)
+            return
+        caption = f"Motion: {path.parent.name if path.parent != self.images else ''} {path.name}".replace("  ", " ")
+        for u in self.users.values():
+            if u["push"]:
+                self._safe(self.tg.send_photo, u["chat_id"], path, caption)
+        log.info("Alert sent: %s", path)
+
+    def _safe(self, fn, *args):
         try:
-            my_logger.debug("COMMAND: " + str(msg))
-            flavor = telepot.flavor(msg)
-            if flavor == 'chat':
-                content_type, chat_type, chat_id = telepot.glance(msg)
-                my_logger.info("Chat message: " + content_type + " - Type: " + chat_type + " - ID: " + str(chat_id) + " - Command: " + msg['text'])
-                # verifico se l'utente da cui ho ricevuto il comando è censito
-                user_exist = False
-                for u in MyIPCameraBot_config.users:
-                    if u is None:
-                        break
-                    if u['telegram_id'] == str(chat_id):
-                        user_exist = True
-                        my_logger.debug("Check userID " + u['telegram_id'] + ": user exist...")
-                # se l'utente non è censito, abortisco
-                # questo controllo è per evitare che le risposte dei messaggi
-                # vadano a richiedenti non abilitati
-                if user_exist == False:
-                    my_logger.info("User NOT exist!!!")
-                    return None
-                # seleziono il tipo di comando da elaborare
-                if msg['text'] == '/help':
-                    self.__comm_help(chat_id)
-                elif msg['text'] == '/start':
-                    self.__comm_help(chat_id)
-                elif msg['text'] == '/jpg':
-                    self.__comm_jpg(chat_id)
-                elif msg['text'] == '/status':
-                    self.__comm_status(chat_id)
-                elif msg['text'] == '/motion':
-                    self.__comm_motion(chat_id)
-                elif msg['text'] == 'Motion Detection OFF':
-                    self.__comm_motion_detection(chat_id, msg["from"]["first_name"], 0)
-                elif msg['text'] == 'Motion Detection ON':
-                    self.__comm_motion_detection(chat_id, msg["from"]["first_name"], 1)
-                elif msg['text'] == '/night':
-                    self.__comm_night(chat_id)
-                elif msg['text'] == 'IR Automatic':
-                    self.__comm_night_IR(chat_id, 0)
-                elif msg['text'] == 'IR On':
-                    self.__comm_night_IR(chat_id, 2)
-                elif msg['text'] == 'IR Off':
-                    self.__comm_night_IR(chat_id, 3)
-                elif msg['text'] == '/rep':
-                    self.__comm_rep(chat_id)
-                elif msg['text'] == 'Clear repository':
-                    self.__comm_rep_clear(chat_id)
-                elif msg['text'] == 'Cancel':
-                    self.__comm_rep_cancel(chat_id)
-                else:
-                    self.__comm_nonCapisco(chat_id)
-            else:
-                raise telepot.BadFlavor(msg)
-        except:
-            my_logger.exception("Unable to parse command: " + str(sys.exc_info()[0]))
+            return fn(*args)
+        except Exception:
+            log.exception("Telegram call failed")
 
-    # ------------------------------------
-    # CameraName = DCS - 932LB
-    # Model = DCS - 932LB1
-    # HardwareVersion = B
-    # CGIVersion=2.1.8
-    # ------------------------------------
-    # /motion.cgi?MotionDetectionEnable=0&ConfigReboot=no
-    # /daynight.cgi?DayNightMode=0&ConfigReboot=0
-    # ------------------------------------
-    def __call_camera(selfself, cam, type_url):
-        try:
-            url_complete = 'http://' + cam['ip'] + ":" + cam['port'] + type_url
-            my_logger.debug("CALL: " + cam['id'] + ' --> ' + url_complete)
-            headers = {'Referer': 'http://' + cam['ip'] + ":" + cam['port'] + ' HTTP/1.0',
-                     'Authorization': 'Basic ' + b64encode("{0}:{1}".format(cam['user'], cam['pwd']))}
-            my_logger.debug("Headers: " + str(headers))
-            r = requests.get(url_complete, headers=headers, auth=HTTPBasicAuth(cam['user'], cam['pwd']))
-            my_logger.info(cam['id'] + ' --> ' + "HTTP Status: {0}".format(r.status_code))
-            if r.status_code != 200:
-                my_logger.debug("Unable to contact camera!")
-            return r
-        except:
-            my_logger.exception("Unable to call camera! " + str(sys.exc_info()[0]))
-
-    def __comm_help(self, toUser):
-        try:
-            bot.sendMessage(toUser, helpMessage)
-            my_logger.info('HELP message sent to user ' + str(toUser))
-        except:
-            my_logger.exception("Unable to send help message: " + str(sys.exc_info()[0]))
-
-    def __comm_jpg(self, toUser):
-        try:
-            for camera in MyIPCameraBot_config.camere:
-                r = self.__call_camera(camera, camera['url_jpg'])
-                if r.status_code == 200:
-                    try:
-                        my_logger.debug("JPG data available")
-                        f = io.BytesIO(r.content)
-                        img = Image.open(f)
-                        now = datetime.now()
-                        jpg_filename = MyIPCameraBot_config.IMAGES_PATH + '/{0}{1}.jpg'.format(camera['id'], now.strftime("%Y%m%d%H%M%S"))
-                        img.save(jpg_filename, 'JPEG')
-                        my_logger.info("Create JPEG: " + jpg_filename)
-                    except:
-                        my_logger.exception("Unable to create image file.")
-                    finally:
-                        f.close()
-                        img.close()
-                    send_bot_image(toUser, jpg_filename)
-                else:
-                    bot.sendMessage(toUser, 'oops! Unable to contact camera ' + camera['id'])
-        except:
-            my_logger.exception("Unable to get image: " + str(sys.exc_info()))
-        finally:
-            time.sleep(3)
-
-    def __comm_status(self, toUser):
-        try:
-            hostname=socket.gethostname()
-            user = self.__getUser(toUser)
-            if user['push'] is True:
-                notifiche="ON"
-            else:
-                notifiche= "OFF"
-            statusMinutes = ((datetime.now()-startTime).total_seconds()) / 60 / 60
-            bot.sendMessage(toUser, "Hi {0}. I run on {1} and it's all ok!\n"
-                                    "I am alert from {2:0,.1f} hours!\n"
-                                    "Your push notifications are {3}!\n\n"
-                                    "more info at www.ccworld.it\n".format(user['name'], hostname, statusMinutes, notifiche))
-            my_logger.info("STATUS sent to user " + str(toUser))
-        except:
-            my_logger.exception("Command failed! " + str(sys.exc_info()[0]))
-
-    def __comm_motion(self, toUser):
-        try:
-            show_keyboard = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='Motion Detection ON'),
-                                                           KeyboardButton(text='Motion Detection OFF')],
-                                                          ])
-            my_logger.debug("Reply keyboard showed.")
-            bot.sendMessage(toUser, "Set motion detection: ", reply_markup=show_keyboard)
-            my_logger.info("MOTION message sent to user " + str(toUser))
-        except:
-            my_logger.exception("Command failed! " + str(sys.exc_info()[0]))
-
-    def __comm_motion_detection(self, toUser, first_name, enabled):
-        try:
-            hide_keyboard = ReplyKeyboardRemove()
-            my_logger.debug("Keyboard hided")
-            bot.sendMessage(toUser, 'wait...', reply_markup=hide_keyboard)
-            for camera in MyIPCameraBot_config.camere:
+    # ---- incoming ---------------------------------------------------------
+    def handle(self, msg: dict):
+        chat_id = msg["chat"]["id"]
+        text = (msg.get("text") or "").strip()
+        user = self.users.get(chat_id)
+        if user is None:  # never answer strangers: they would learn the bot exists
+            log.warning("Ignored message from unknown chat %s", chat_id)
+            return
+        log.info("%s: %s", user["name"], text)
+        cmd = text.split("@")[0].lower() if text.startswith("/") else text
+        tg = self.tg
+        if cmd in ("/start", "/help"):
+            tg.send_message(chat_id, f"Hi {user['name']}!\n\n{HELP}")
+        elif cmd == "/jpg":
+            self.cmd_jpg(chat_id)
+        elif cmd == "/motion":
+            tg.send_message(chat_id, "Motion detection:", keyboard=KEY_MOTION)
+        elif cmd in ("Motion detection ON", "Motion detection OFF"):
+            self.cmd_camera_url(chat_id, "motion_on_url" if cmd.endswith("ON") else "motion_off_url",
+                                f"{cmd} (by {user['name']})", notify_all=True)
+        elif cmd == "/night":
+            tg.send_message(chat_id, "Night mode:", keyboard=KEY_NIGHT)
+        elif cmd in ("IR auto", "IR on", "IR off"):
+            key = {"IR auto": "ir_auto_url", "IR on": "ir_on_url", "IR off": "ir_off_url"}[cmd]
+            self.cmd_camera_url(chat_id, key, cmd)
+        elif cmd == "/pause":
+            user["push"] = False
+            tg.send_message(chat_id, "Alerts paused for you. /resume to get them again.")
+        elif cmd == "/resume":
+            user["push"] = True
+            tg.send_message(chat_id, "Alerts are on.")
+        elif cmd == "/status":
+            hours = (datetime.now() - self.started).total_seconds() / 3600
+            tg.send_message(chat_id, (
+                f"Hi {user['name']}, I run on {socket.gethostname()} and all is well.\n"
+                f"Up for {hours:.1f} hours, watching {len(self.cameras)} cameras.\n"
+                f"Your alerts are {'ON' if user['push'] else 'OFF'}.\n"
+                f"MyIPCameraBot {__version__}"))
+        elif cmd == "/rep":
+            n = sum(1 for _ in self.iter_images())
+            tg.send_message(chat_id, f"The folder holds {n} pictures.", keyboard=KEY_REP)
+        elif cmd == "Clear repository":
+            n = 0
+            for p in self.iter_images():
                 try:
-                    r = self.__call_camera(camera, camera['url_motion_detection'].format(enabled))
-                    if r.status_code == 200:
-                        for u in MyIPCameraBot_config.users:
-                            if u is None:
-                                continue
-                            if u['push'] is True:
-                                bot.sendMessage(u['telegram_id'], 'Camera: {0} - Motion detection:{1} ' 
-                                                                  'by {2}'.format(camera['id'], enabled, u['name']))
-                                my_logger.info("MOTION command sent to user " + u['name'])
-                    else:
-                        bot.sendMessage(toUser, 'oops! Unable to contact camera ' + camera['id'])
-                except:
-                    print(str(datetime.now()), 'Command failed! ', sys.exc_info()[0], toUser)
-        except:
-            my_logger.exception("Command failed! " + str(sys.exc_info()[0]))
-
-    def __comm_night(self, toUser):
-        try:
-            show_keyboard = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='IR Automatic')],
-                                                          [KeyboardButton(text='IR On'), KeyboardButton(text='IR Off')],
-                                                          ])
-            bot.sendMessage(toUser, "Select a night mode:", reply_markup=show_keyboard)
-            my_logger.info("NIGHT message sent to user " + str(toUser))
-        except:
-            my_logger.exception("Command failed! " + str(sys.exc_info()[0]))
-
-    def __comm_night_IR(self, toUser, enabled):
-        try:
-            hide_keyboard = ReplyKeyboardRemove()
-            my_logger.debug("Keyboard hided")
-            bot.sendMessage(toUser, 'wait...', reply_markup=hide_keyboard)
-            for camera in MyIPCameraBot_config.camere:
-                try:
-                    r = self.__call_camera(camera, camera['url_motion_detection'].format(enabled))
-                    if r.status_code == 200:
-                        bot.sendMessage(toUser, 'Camera: {0} -- Infrared: {1}'.format(camera['id'], enabled))
-                        my_logger.info("IR AUTO message sent to user " + str(toUser))
-                    else:
-                        bot.sendMessage(toUser, 'oops! Unable to contact camera ' + camera['id'])
-                except:
-                    print(str(datetime.now()), 'Command failed! ', sys.exc_info()[0], toUser)
-        except:
-            my_logger.exception("Command __comm_night_IR failed!")
-
-    def __comm_rep(self, toUser):
-        try:
-            cpt = sum([len(files) for r, d, files in os.walk(MyIPCameraBot_config.IMAGES_PATH)])
-
-            show_keyboard = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='Clear repository'),
-                                                           KeyboardButton(text='Cancel')],
-                                                          ])
-            my_logger.debug("Reply keyboard showed.")
-            bot.sendMessage(toUser, "Repository folder contains {0} JPG.".format(cpt), reply_markup=show_keyboard)
-            my_logger.info("REP message sent to user " + str(toUser))
-        except:
-            my_logger.exception("Command __comm_rep failed!")
-
-    def __comm_rep_clear(self, toUser):
-        try:
-            hide_keyboard = ReplyKeyboardRemove()
-            my_logger.debug("Keyboard hided")
-            bot.sendMessage(toUser, 'wait...', reply_markup=hide_keyboard)
-            file_list_to_remove = glob.glob(MyIPCameraBot_config.IMAGES_PATH + "/*.jpg")
-            for filePath in file_list_to_remove:
-                try:
-                    os.remove(filePath)
+                    p.unlink()
+                    n += 1
                 except OSError:
-                    print("Error while deleting file")
-            bot.sendMessage(toUser, "Repository cleared!")
-            my_logger.info("REP CLEAR message sent to user " + str(toUser))
-        except:
-            my_logger.exception("Command __comm_rep_clear failed!")
+                    log.exception("Cannot delete %s", p)
+            tg.send_message(chat_id, f"Deleted {n} pictures.", remove_keyboard=True)
+        elif cmd == "Cancel":
+            tg.send_message(chat_id, "OK.", remove_keyboard=True)
+        else:
+            tg.send_message(chat_id, "Sorry, I do not understand. /help")
 
-    def __comm_rep_cancel(self, toUser):
+    def cmd_jpg(self, chat_id: int):
+        if not self.cameras:
+            self.tg.send_message(chat_id, "No camera configured.")
+        for cam in self.cameras:
+            try:
+                data = cam.snapshot()
+            except Exception as e:
+                log.warning("Snapshot from %s failed: %s", cam.name, e)
+                self.tg.send_message(chat_id, f"Oops! Unable to reach camera {cam.name}")
+                continue
+            self.tg.send_photo(chat_id, data, f"{cam.name} {datetime.now():%H:%M:%S}")
+
+    def cmd_camera_url(self, chat_id: int, key: str, label: str, notify_all=False):
+        self.tg.send_message(chat_id, "Wait...", remove_keyboard=True)
+        for cam in self.cameras:
+            if not cam.urls.get(key):
+                self.tg.send_message(chat_id, f"{cam.name}: command not configured")
+                continue
+            try:
+                cam.get(key)
+            except Exception as e:
+                log.warning("%s on %s failed: %s", key, cam.name, e)
+                self.tg.send_message(chat_id, f"Oops! Unable to reach camera {cam.name}")
+                continue
+            text = f"{cam.name}: {label}"
+            if notify_all:
+                self.broadcast(text)
+            else:
+                self.tg.send_message(chat_id, text)
+
+    def iter_images(self):
+        pattern = "**/*" if self.cfg["general"]["recursive"] else "*"
+        return (p for p in self.images.glob(pattern) if p.is_file() and p.suffix.lower() in IMAGE_EXT)
+
+    # ---- loops ------------------------------------------------------------
+    def poll(self):
+        offset = None
+        while not self.stop.is_set():
+            try:
+                params = {"timeout": 50, "allowed_updates": ["message"]}
+                if offset:
+                    params["offset"] = offset
+                updates = self.tg.call("getUpdates", http_timeout=60, **params)
+            except Exception:
+                log.exception("getUpdates failed")
+                time.sleep(10)
+                continue
+            for up in updates:
+                offset = up["update_id"] + 1
+                if "message" in up:
+                    try:
+                        self.handle(up["message"])
+                    except Exception:
+                        log.exception("Error handling %s", up["message"].get("text"))
+
+    def housekeeping(self):
+        keep = self.cfg["general"]["keep_days"]
+        while keep and not self.stop.wait(3600):
+            limit = time.time() - keep * 86400
+            for p in self.iter_images():
+                try:
+                    if p.stat().st_mtime < limit:
+                        p.unlink()
+                except OSError:
+                    pass
+
+    def run(self):
+        me = self.tg.call("getMe")
+        log.info("Bot @%s started, watching %s", me["username"], self.images)
+        self.tg.call("setMyCommands", commands=[
+            {"command": c[1:], "description": d} for c, d in
+            (line.split(" - ", 1) for line in HELP.splitlines()[1:])])
+        observer = Observer()
+        observer.schedule(FolderHandler(self), str(self.images), recursive=self.cfg["general"]["recursive"])
+        observer.start()
+        threading.Thread(target=self.housekeeping, daemon=True).start()
+        self.broadcast(f"I'm on and watching {len(self.cameras)} cameras. /help")
         try:
-            hide_keyboard = ReplyKeyboardRemove()
-            my_logger.debug("Keyboard hided")
-            bot.sendMessage(toUser, 'cancel...', reply_markup=hide_keyboard)
-            my_logger.info("REP CANCEL message sent to user " + str(toUser))
-        except:
-            my_logger.exception("Command __comm_rep_clear failed!")
+            self.poll()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.stop.set()
+            observer.stop()
+            observer.join()
 
-    def __comm_nonCapisco(self, toUser):
+
+def wait_until_complete(path: Path, timeout: float = 15) -> bool:
+    """FTP uploads create the file before writing it: wait for a complete JPEG."""
+    deadline = time.monotonic() + timeout
+    last = -1
+    while time.monotonic() < deadline:
         try:
-            bot.sendMessage(toUser, "sorry I do not understand...")
-            my_logger.info("NOT UNDERSTAND message sent to user " + str(toUser))
-        except:
-            my_logger.exception("Command failed! " + str(sys.exc_info()[0]))
-
-    def __getUser(self, userID):
-        for usr in MyIPCameraBot_config.users:
-            if usr['telegram_id'] == str(userID):
-                return usr
-        return None
-
-
-def create_logger():
-    try:
-        # create logger
-        global my_logger
-        my_logger = logging.getLogger('MyLogger')
-        my_logger.setLevel(logging.DEBUG)
-
-        # create rotating file handler and set level
-        fl = logging.handlers.RotatingFileHandler(
-            MyIPCameraBot_config.LOG_FILENAME, maxBytes=500000, backupCount=5)
-        fl.setLevel(logging.INFO)
-
-        # create console handler and set level to debug
-        cns = logging.StreamHandler(sys.stdout)
-        cns.setLevel(logging.DEBUG)
-
-        # create formatter
-        formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-
-        # add formatters
-        fl.setFormatter(formatter)
-        cns.setFormatter(formatter)
-
-        # add ch to logger
-        my_logger.addHandler(fl)
-        my_logger.addHandler(cns)
-
-        my_logger.debug("Rotating File logger created")
-    except:
-        print(str(sys.exc_info()))
-        my_logger.exception("Unable to create logger")
+            size = path.stat().st_size
+            if size > 0 and size == last:
+                with open(path, "rb") as f:
+                    head = f.read(2)
+                    f.seek(-2, os.SEEK_END)
+                    tail = f.read(2)
+                if head == b"\xff\xd8" and tail == b"\xff\xd9":
+                    return True
+            last = size
+        except OSError:
+            pass
+        time.sleep(0.5)
+    return False
 
 
-def send_bot_image(toUser, filename):
-    try:
-        my_logger.info("New ondemand JPG: " + filename)
-        f = open(filename, 'rb')
-        bot.sendPhoto(toUser, f)
-        my_logger.debug('Image message sent to ' + str(toUser))
-        lastMessage = datetime.now()  # aggiorno il dateTime di ultima notifica
-        my_logger.debug("Last message dateTime set @: " + str(lastMessage))
-    except:
-        my_logger.exception("Unable to send image message to user")
-    finally:
-        f.close()
+class FolderHandler(FileSystemEventHandler):
+    def __init__(self, bot: Bot):
+        self.bot = bot
 
-
-# ------ GESTORE DEL WATCHDOG
-class WatchdogHandler(FileSystemEventHandler):
+    def _new(self, path: str):
+        p = Path(path)
+        if p.suffix.lower() in IMAGE_EXT:
+            threading.Thread(target=self.bot.alert, args=(p,), daemon=True).start()
 
     def on_created(self, event):
-        my_logger.debug("Auto discover new JPG: " + event.src_path)
+        if not event.is_directory:
+            self._new(event.src_path)
 
-        # controllo che i nuovi files siano immagini con estensione .jpg
-        if os.path.splitext(event.src_path)[1] != ".jpg":
-            my_logger.debug("The new file is not a .jpg")
-            return None  # no image .jpg
-        if (datetime.now() - lastMessage).seconds < MyIPCameraBot_config.SEND_SECONDS:
-            my_logger.info("Too many transmissions. Passed only {0}/{1} seconds.".format((datetime.now() - lastMessage).seconds, MyIPCameraBot_config.SEND_SECONDS))
-            return None  # no image .jpg
-        # ciclo tra gli utenti in configurazione
-        for u in MyIPCameraBot_config.users:
-            if u is None:
-                continue
-            # verifico che gli utenti abbiano le notifiche PUSH abilitate e che sia già
-            # trascorso il tempo minimo tra due invii successivi
-            if u['push'] is True:  # and (datetime.now()-lastMessage).seconds > MyIPCameraBot_config.SEND_SECONDS:
-                send_bot_image(u['telegram_id'], event.src_path)
-            else:
-                my_logger.info("Message not sent. The user may be configured without sending push. "
-                      "They must spend at least {0} seconds"
-                      "after the last transmission ({1})".format(MyIPCameraBot_config.SEND_SECONDS, lastMessage))
+    def on_moved(self, event):  # many FTP servers upload to a temp name, then rename
+        if not event.is_directory:
+            self._new(event.dest_path)
+
+
+def setup_logging(log_file: str, debug: bool):
+    handlers = [logging.StreamHandler(sys.stdout)]
+    if log_file:
+        handlers.append(logging.handlers.RotatingFileHandler(log_file, maxBytes=500_000, backupCount=5))
+    logging.basicConfig(level=logging.DEBUG if debug else logging.INFO, handlers=handlers,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[1])
+    ap.add_argument("-c", "--config", default=Path(__file__).with_name("config.toml"), type=Path)
+    ap.add_argument("--debug", action="store_true")
+    args = ap.parse_args()
+    cfg = load_config(args.config)
+    setup_logging(cfg["general"]["log_file"], args.debug)
+    Bot(cfg).run()
+
 
 if __name__ == "__main__":
-
-    create_logger()
-
-    startTime = datetime.now()
-    my_logger.info("--------------------------------------")
-    my_logger.info("START @: " + str(startTime))
-
-    # datetime dell'ultimo messaggio inviato:
-    # E' possibile infatti impostare che tra un messaggio ed il successivo
-    # debbano trascorrere almeno un TOT di secondi
-    global lastMessage
-    lastMessage = datetime.now()
-    my_logger.debug("Last message dateTime set @: " + str(lastMessage))
-
-    # ------ TELEGRAM --------------
-    # inizializzo il BOT usando il TOKEN segreto dal file di configurazione
-    # ed utilizzando la classe gestore
-    try:
-        bot = BotCommandsHandler(MyIPCameraBot_config.TELEGRAM_BOT_TOKEN)
-        my_logger.info("Bot: " + str(bot.getMe()))
-    except:
-        my_logger.exception("Unable to init BOT!")
-        my_logger.exception("Unable to init BOT: EXIT!! " + str(sys.exc_info()[0]))
-        exit()
-    # invio un messaggio di benvenuto agli utenti censiti nel file di configurazione
-    try:
-        helpMessage = 'My commands:\n' \
-                      '/help: commands list\n' \
-                      '/jpg: I send you all JPG camera snapshot\n' \
-                      '/motion: set motion detection\n' \
-                      '/night: set night mode (infrared)\n' \
-                      '/status: my status\n' \
-                      '/rep: manage JPEG repository\n\n' \
-                      'more info at www.ccworld.it\n'
-        for u in MyIPCameraBot_config.users:
-            if u is None:
-                break
-            my_logger.info('Welcome to Telegram user: ' + str(u))
-            welcome = "I'm active now!!\n\n" \
-                      "I can send you camera's images when I detect a movement. " \
-                      "Or you can ask for them whenever you want.\n\n"
-            bot.sendMessage(u['telegram_id'], 'Hi {0}! '.format(u['name']) + welcome + helpMessage)
-        bot.message_loop()
-        my_logger.info("Listen...")
-    except:
-        my_logger.exception("Problemi nella configuazione degli utenti: " + str(sys.exc_info()[0]))
-    # ------ WATCHDOG --------------
-    try:
-        # leggo il path su cui abilitare il watchDog dal file di configurazione,
-        # altrimenti imposto di default il percorso in cui risiede lo script python
-        # watchDogPath = MyIPCameraBot_config.IMAGES_PATH if MyIPCameraBot_config.IMAGES_PATH > 1 else '.'
-        watchDogPath = MyIPCameraBot_config.IMAGES_PATH
-        # associo la classe che gestisce la logica del watchDog, gli passo il percorso
-        # sul fil system locale e spengo la recursione delle cartelle
-        observer = Observer()
-        observer.schedule(WatchdogHandler(), watchDogPath, recursive=False)
-        # avvio il watchdog
-        observer.start()
-        my_logger.debug("Watchdog started")
-    except:
-        my_logger.exception("Watchdog error")
-    # tengo in vita il processo fino a che
-    # qualcuno non lo interrompe da tastiera
-    try:
-        while 1:
-            time.sleep(1)
-    except KeyboardInterrupt:
-        observer.stop()
-    observer.join()
-
-
-
-
-
-
+    main()
